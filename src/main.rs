@@ -1307,18 +1307,21 @@ async fn apply_settings(app: Shared, input: ConfigJson) -> Response {
 }
 
 /// The index a listener on `old[idx]` moves to after the list changed. If
-/// that stream is gone, the next station in `old` that still exists, or the
-/// last station when it was the last one.
+/// that stream is gone, the next station in the play order (favorites first,
+/// like the picker and Next / Previous) that still exists, or the last one
+/// in that order when it was the last.
 fn next_station(old: &[Station], cur: &[Station], index: &HashMap<&str, usize>, idx: usize) -> usize {
-    old.iter()
-        .skip(idx.saturating_add(1))
-        .find_map(|st| index.get(st.url.as_str()).copied())
-        .unwrap_or_else(|| cur.len().saturating_sub(1))
+    let order = stations::play_order(old);
+    let pos = order.iter().position(|&i| i == idx).unwrap_or(0);
+    order.iter()
+        .skip(pos + 1)
+        .find_map(|&i| index.get(old[i].url.as_str()).copied())
+        .unwrap_or_else(|| stations::play_order(cur).last().copied().unwrap_or_else(|| cur.len().saturating_sub(1)))
 }
 
 /// Keeps every listener on the same stream after the list was reordered.
 /// Listeners whose station was removed are moved to the next station in the
-/// old list that still exists (the last one when it was the last station).
+/// play order that still exists (the last one when it was the last station).
 fn remap_sessions(app: &App, old: &[Station], cur: &[Station], had_proxy: bool) {
     let has_proxy = app.proxy.read().unwrap().1.is_some();
     let mut index: HashMap<&str, usize> = HashMap::new();
@@ -1751,6 +1754,7 @@ mod tests {
             list.iter().enumerate().map(|(i, s)| (s.url.as_str(), i)).collect()
         }
         let st = |n: &str| Station { name: n.into(), url: format!("http://x/{n}"), use_proxy: false, favorite: false };
+        let fav = |n: &str| Station { favorite: true, ..st(n) };
         let old = [st("A"), st("B"), st("C"), st("D")];
         // B removed: C is next (D when C is gone as well).
         let cur = [st("A"), st("C"), st("D")];
@@ -1760,6 +1764,23 @@ mod tests {
         // The last station was removed: stay on the last one that is left.
         let cur = [st("A"), st("B"), st("C")];
         assert_eq!(next_station(&old, &cur, &index_of(&cur), 3), 2);
+
+        // The replacement follows the play order (favorites first), not the
+        // file order: listening to A with B a favorite, removing A goes to C
+        // (the next visible row), not to the favorite B.
+        let old = [st("A"), fav("B"), st("C"), st("D")];
+        let cur = [fav("B"), st("C"), st("D")];
+        assert_eq!(next_station(&old, &cur, &index_of(&cur), 0), 1);
+        // Removing the favorite B while listening to it goes to C, the next
+        // visible row after it, not to the next file neighbour.
+        let old = [st("A"), fav("B"), fav("C"), st("D")];
+        let cur = [st("A"), fav("C"), st("D")];
+        assert_eq!(next_station(&old, &cur, &index_of(&cur), 1), 1);
+        // Removing the last visible station falls back to the last visible
+        // one that is left (a non-favorite), not the last in the file.
+        let old = [st("A"), fav("B"), st("C")];
+        let cur = [st("A"), fav("B")];
+        assert_eq!(next_station(&old, &cur, &index_of(&cur), 2), 0);
     }
 
     #[test]
