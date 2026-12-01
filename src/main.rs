@@ -9,7 +9,7 @@ mod audio;
 mod http;
 mod stations;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -78,6 +78,10 @@ struct Relay {
     writable: tokio::sync::Notify,
     subscribers: Mutex<HashMap<usize, mpsc::Sender<RelayResult>>>,
     notify: tokio::sync::Notify,
+    /// Rolling buffer of the most recent audio (chunks, total bytes), replayed
+    /// to a new listener so it can start without waiting for the live trickle.
+    /// Updated under the subscribers lock so a join sees a consistent snapshot.
+    recent: Mutex<(VecDeque<Bytes>, usize)>,
 }
 
 struct App {
@@ -242,6 +246,13 @@ impl App {
 
 /// Audio read to measure the bitrate of a stream without ICY metadata.
 const MEASURE_BYTES: usize = 32 * 1024;
+
+/// Recent audio kept per shared relay, replayed to a listener that joins an
+/// already-playing stream. Without it a late joiner only receives the live
+/// stream at real-time pace and waits several seconds for the browser to buffer
+/// enough to start ("Connecting to…"). The burst lets it start at once, the
+/// same way an upstream's own burst-on-connect starts the first listener.
+const RECENT_CAP: usize = 128 * 1024;
 
 enum StreamTitle { NoMetadata, Unchanged, Title(String) }
 
@@ -893,7 +904,23 @@ fn relay_response(app: &Shared, key: RelayKey, relay: Arc<Relay>) -> Response {
     };
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel(4);
-    relay.subscribers.lock().unwrap().insert(id, tx);
+    {
+        let mut subscribers = relay.subscribers.lock().unwrap();
+        // Hand the joiner the recent audio as one burst so its browser can start
+        // right away instead of waiting for the real-time trickle to buffer.
+        // Seeding before the insert (under the same lock the fan-out uses) keeps
+        // the burst contiguous with the live chunks that follow.
+        let recent = relay.recent.lock().unwrap();
+        if recent.1 > 0 {
+            let mut burst = Vec::with_capacity(recent.1);
+            for chunk in recent.0.iter() {
+                burst.extend_from_slice(chunk);
+            }
+            let _ = tx.try_send(Ok(Bytes::from(burst)));
+        }
+        drop(recent);
+        subscribers.insert(id, tx);
+    }
     relay.writable.notify_one();
     let subscription = RelaySubscription { app: app.clone(), key, id, relay: relay.clone() };
     Response::builder()
@@ -919,6 +946,20 @@ async fn send_audio(relay: &Relay, bytes: Bytes) -> bool {
             }
             let full = subscribers.values().filter(|tx| tx.capacity() == 0).count();
             if full == 0 || (yielded && full < subscribers.len()) {
+                // Record the chunk for late joiners in the same lock hold as the
+                // fan-out, so a join either gets it in its burst or live, never
+                // neither (a gap) and never both (a duplicate).
+                {
+                    let mut recent = relay.recent.lock().unwrap();
+                    recent.0.push_back(bytes.clone());
+                    recent.1 += bytes.len();
+                    while recent.1 > RECENT_CAP {
+                        match recent.0.pop_front() {
+                            Some(old) => recent.1 -= old.len(),
+                            None => break,
+                        }
+                    }
+                }
                 subscribers.retain(|_, tx| {
                     if tx.is_closed() {
                         return false;
@@ -1093,6 +1134,7 @@ async fn open_relay(app: &Shared, key: &RelayKey, st: &Station) -> (Response, Op
         writable: tokio::sync::Notify::new(),
         subscribers: Mutex::new(HashMap::new()),
         notify: tokio::sync::Notify::new(),
+        recent: Mutex::new((VecDeque::new(), 0)),
     });
     let response = relay_response(app, key.clone(), relay.clone());
     // MP3 and ADTS AAC can synchronise after joining mid-stream; container
@@ -1742,6 +1784,7 @@ mod tests {
                 writable: tokio::sync::Notify::new(),
                 subscribers: Mutex::new(HashMap::new()),
                 notify: tokio::sync::Notify::new(),
+                recent: Mutex::new((VecDeque::new(), 0)),
             };
             let (tx_full, mut rx_full) = mpsc::channel(4);
             let (tx_room, mut rx_room) = mpsc::channel(4);
@@ -1761,6 +1804,71 @@ mod tests {
             drop(rx_room);
             assert!(send_audio(&relay, Bytes::from_static(b"next")).await);
             assert_eq!(relay.subscribers.lock().unwrap().len(), 1);
+        });
+    }
+
+    /// The rolling buffer keeps only the newest RECENT_CAP bytes so a joiner's
+    /// burst is bounded on small routers.
+    #[test]
+    fn recent_buffer_trims_to_cap() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let relay = Relay {
+                content_type: "audio/mpeg".into(),
+                writable: tokio::sync::Notify::new(),
+                subscribers: Mutex::new(HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+                recent: Mutex::new((VecDeque::new(), 0)),
+            };
+            let (tx, mut rx) = mpsc::channel(4);
+            relay.subscribers.lock().unwrap().insert(0, tx);
+            let chunk_size = 16 * 1024;
+            let n = RECENT_CAP / chunk_size + 12; // well past the cap
+            for i in 0..n {
+                assert!(send_audio(&relay, Bytes::from(vec![i as u8; chunk_size])).await);
+                while rx.try_recv().is_ok() {} // keep the queue drained
+            }
+            let recent = relay.recent.lock().unwrap();
+            assert!(recent.1 <= RECENT_CAP);
+            let kept = RECENT_CAP / chunk_size;
+            assert_eq!(recent.0.len(), kept);
+            // The oldest chunks were dropped; the newest `kept` remain in order.
+            for (j, chunk) in recent.0.iter().enumerate() {
+                assert_eq!(chunk[0], (n - kept + j) as u8);
+            }
+        });
+    }
+
+    /// A listener joining an already-playing relay receives the recent audio as
+    /// its first bytes, so it can start without waiting for the live trickle.
+    #[test]
+    fn joiner_gets_recent_audio_burst() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let app = test_app("/tmp/unused.ini", "http://x/stream");
+            let relay = Arc::new(Relay {
+                content_type: "audio/mpeg".into(),
+                writable: tokio::sync::Notify::new(),
+                subscribers: Mutex::new(HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+                recent: Mutex::new((VecDeque::new(), 0)),
+            });
+            // An existing listener keeps the relay "playing" while audio accrues.
+            let (tx, mut rx) = mpsc::channel(4);
+            relay.subscribers.lock().unwrap().insert(0, tx);
+            let mut expected = Vec::new();
+            for i in 0..5u8 {
+                let chunk = vec![i + 1; 16 * 1024];
+                expected.extend_from_slice(&chunk);
+                assert!(send_audio(&relay, Bytes::from(chunk)).await);
+                while rx.try_recv().is_ok() {}
+            }
+            let key = RelayKey { url: "http://x/stream".into(), proxy: None, user_agent: Arc::from("") };
+            let response = relay_response(&app, key, relay.clone());
+            // Close every sender so the new listener's body ends after the burst.
+            relay.subscribers.lock().unwrap().clear();
+            let body = axum::body::to_bytes(response.into_body(), RECENT_CAP * 2).await.unwrap();
+            assert_eq!(body.as_ref(), expected.as_slice());
         });
     }
 
