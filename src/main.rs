@@ -903,8 +903,11 @@ fn relay_response(app: &Shared, key: RelayKey, relay: Arc<Relay>) -> Response {
 }
 
 // A fast upstream can fill every queue before the HTTP writers are scheduled.
-// Pace it to the fastest listener. Evict a lagging peer only after the writers
-// have had a turn and at least one listener can accept the next chunk.
+// Pace it to the fastest listener: after the writers have had a turn, send to
+// every listener with room. A listener whose queue is full is buffering, not
+// gone — skip this chunk for it rather than closing its connection. Closing it
+// made a refreshing page replay the stale chunks left in its queue, reconnect,
+// and oscillate between past and live audio.
 async fn send_audio(relay: &Relay, bytes: Bytes) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut yielded = false;
@@ -916,7 +919,13 @@ async fn send_audio(relay: &Relay, bytes: Bytes) -> bool {
             }
             let full = subscribers.values().filter(|tx| tx.capacity() == 0).count();
             if full == 0 || (yielded && full < subscribers.len()) {
-                subscribers.retain(|_, tx| tx.try_send(Ok(bytes.clone())).is_ok());
+                subscribers.retain(|_, tx| {
+                    if tx.is_closed() {
+                        return false;
+                    }
+                    let _ = tx.try_send(Ok(bytes.clone()));
+                    true
+                });
                 return !subscribers.is_empty();
             }
         }
@@ -1718,6 +1727,40 @@ mod tests {
             server.await.unwrap();
             assert_eq!(audio, b"aaaabbbbccccdd");
             assert_eq!(titles, ["Song", ""]);
+        });
+    }
+
+    /// A listener whose queue is full is buffering, not gone: it must keep its
+    /// connection (and its queued audio) while a faster listener is served.
+    /// Evicting it made a refreshing page replay stale audio and reconnect.
+    #[test]
+    fn buffering_listener_is_kept_not_evicted() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let relay = Relay {
+                content_type: "audio/mpeg".into(),
+                writable: tokio::sync::Notify::new(),
+                subscribers: Mutex::new(HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+            };
+            let (tx_full, mut rx_full) = mpsc::channel(4);
+            let (tx_room, mut rx_room) = mpsc::channel(4);
+            for _ in 0..4 {
+                tx_full.try_send(Ok(Bytes::from_static(b"old"))).unwrap();
+            }
+            relay.subscribers.lock().unwrap().insert(1, tx_full);
+            relay.subscribers.lock().unwrap().insert(2, tx_room);
+
+            assert!(send_audio(&relay, Bytes::from_static(b"live")).await);
+            // Both listeners survive; the full one was skipped, not closed.
+            assert_eq!(relay.subscribers.lock().unwrap().len(), 2);
+            assert_eq!(rx_room.try_recv().unwrap().ok().unwrap(), Bytes::from_static(b"live"));
+            assert_eq!(rx_full.try_recv().unwrap().ok().unwrap(), Bytes::from_static(b"old"));
+
+            // A closed listener is still dropped.
+            drop(rx_room);
+            assert!(send_audio(&relay, Bytes::from_static(b"next")).await);
+            assert_eq!(relay.subscribers.lock().unwrap().len(), 1);
         });
     }
 
