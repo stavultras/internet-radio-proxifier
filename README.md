@@ -170,7 +170,7 @@ architecture in its name, which the ImageBuilder does not find ("package
 mentioned in index not found"), so rename it:
 
 ```sh
-mv internet-radio-proxifier-0.1-openwrt-aarch64_cortex-a53.apk packages/internet-radio-proxifier-0.1-r1.apk
+mv internet-radio-proxifier-0.2-openwrt-aarch64_cortex-a53.apk packages/internet-radio-proxifier-0.2-r1.apk
 ```
 
 OpenWrt 24.10: the ipk works under its release name; the standard one would
@@ -303,7 +303,7 @@ tests everything (unit tests, every binary started under qemu, the Windows
 package on a Windows runner) and, when there is no tag `v<VERSION>` yet,
 publishes the packages as GitHub Release `v<VERSION>`. To publish a version
 again, delete its release and tag on GitHub and push the tag `v<VERSION>`
-(`git tag v0.1 && git push origin v0.1`). A test run without a
+(`git tag v0.2 && git push origin v0.2`). A test run without a
 release can be started by hand from the Actions tab (`gh workflow run
 build.yml`).
 

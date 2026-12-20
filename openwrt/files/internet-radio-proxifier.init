@@ -8,18 +8,20 @@ NAME=internet-radio-proxifier
 PROG=/usr/bin/$NAME
 EXAMPLE=/usr/share/$NAME/settings.example.ini
 
-# First start (or a missing file): create the settings file from the
-# example, owned by the service user, who must be able to rewrite it from
-# the settings page.
+# Create a missing settings file from the example. Always fix ownership and
+# mode as well: sysupgrade restores /etc/internet-radio-proxifier/ as root,
+# while the service runs as nobody and must rewrite the file from the
+# settings page.
 prepare_settings() {
 	local file="$1" dir="${1%/*}"
-	[ -f "$file" ] && return 0
-	[ -f "$EXAMPLE" ] || return 1
-	mkdir -p "$dir" && cp "$EXAMPLE" "$file" || return 1
-	chown nobody:nogroup "$dir" "$file" 2>/dev/null || chown 65534:65534 "$dir" "$file"
+	if [ ! -f "$file" ]; then
+		[ -f "$EXAMPLE" ] || return 1
+		mkdir -p "$dir" && cp "$EXAMPLE" "$file" || return 1
+		logger -t $NAME "created $file from $EXAMPLE"
+	fi
+	chown nobody:nogroup "$dir" "$file" 2>/dev/null || chown 65534:65534 "$dir" "$file" || return 1
 	chmod 700 "$dir"
 	chmod 600 "$file"
-	logger -t $NAME "created $file from $EXAMPLE"
 }
 
 start_service() {
